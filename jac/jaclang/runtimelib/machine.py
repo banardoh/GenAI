@@ -30,7 +30,7 @@ from typing import (
 )
 from uuid import UUID
 
-
+from jaclang.compiler import unitree as ast
 from jaclang.compiler.constant import Constants as Con, EdgeDir, colors
 from jaclang.compiler.program import JacProgram
 from jaclang.runtimelib.archetype import (
@@ -54,12 +54,26 @@ from jaclang.runtimelib.constructs import (
     WalkerAnchor,
     WalkerArchetype,
 )
+from jaclang.runtimelib.data_mapper.access_pattern import (
+    get_access_pattern,
+    get_access_pattern_single_walker,
+)
+from jaclang.runtimelib.data_mapper.perf_measure import print_performance_info
+from jaclang.runtimelib.data_mapper.plot import plot_and_save
+from jaclang.runtimelib.data_mapper.partitioner import (
+    random_partition,
+    round_robin_partition,
+)
+from jaclang.runtimelib.data_mapper.size_calc import calculate_size
 from jaclang.runtimelib.memory import Memory, Shelf, ShelfStorage
 from jaclang.runtimelib.utils import (
     all_issubclass,
     traverse_graph,
 )
 from jaclang.utils import infer_language
+
+import networkx as nx
+
 
 import pluggy
 
@@ -415,6 +429,7 @@ class JacWalker:
                         next.append(anchor)
                     else:
                         raise ValueError("Anchor should be NodeAnchor or EdgeAnchor.")
+            wanch.set_trace.append(set(next))
             if insert_loc < -len(wanch.next):  # for out of index selection
                 insert_loc = 0
             elif insert_loc < 0:
@@ -463,7 +478,28 @@ class JacWalker:
         warch = walker.archetype
         walker.path = []
         current_loc = node.archetype
+        if isinstance(current_loc, EdgeArchetype):
+            walker.set_trace.append({current_loc.__jac__.target})
+        elif isinstance(current_loc, NodeArchetype):
+            walker.set_trace.append({current_loc.__jac__})
 
+        all_nodes, all_edges = JacPIM._get_graph_nodes_and_edges()
+        if isinstance(current_loc, EdgeArchetype):
+            start_node = current_loc.__jac__.target
+        else:
+            start_node = current_loc.__jac__
+        node_idx = all_nodes.index(start_node)
+        graph = JacPIM.get_networkx(all_nodes, all_edges)
+        # JacPIM.networkx_gen_png(graph)
+        walker_code = JacPIM.get_walker_code(walker.archetype)
+
+        traversal_path = get_access_pattern_single_walker(
+            start_idx=node_idx,
+            network=graph,
+            walker_type=walker_code,
+        )
+
+        access_pattern = get_access_pattern(network=graph, paths=traversal_path)
         # walker ability on any entry
         for i in warch._jac_entry_funcs_:
             if not i.trigger:
@@ -473,6 +509,11 @@ class JacWalker:
 
         while len(walker.next):
             if current_loc := walker.next.pop(0).archetype:
+                # Push the node into walker trace
+                if isinstance(current_loc, EdgeArchetype):
+                    walker.trace.append(current_loc.__jac__.target)
+                elif isinstance(current_loc, NodeArchetype):
+                    walker.trace.append(current_loc.__jac__)
                 # walker ability with loc entry
                 for i in warch._jac_entry_funcs_:
                     if (
@@ -485,6 +526,10 @@ class JacWalker:
                     ):
                         i.func(warch, current_loc)
                     if walker.disengaged:
+                        walker_trace_graph = JacPIM.gen_walker_trace_graph(
+                            all_nodes, graph, walker
+                        )
+                        plot_and_save(graph, access_pattern, walker_trace_graph)
                         return warch
 
                 # loc ability with any entry
@@ -492,6 +537,10 @@ class JacWalker:
                     if not i.trigger:
                         i.func(current_loc, warch)
                     if walker.disengaged:
+                        walker_trace_graph = JacPIM.gen_walker_trace_graph(
+                            all_nodes, graph, walker
+                        )
+                        plot_and_save(graph, access_pattern, walker_trace_graph)
                         return warch
 
                 # loc ability with walker entry
@@ -503,6 +552,10 @@ class JacWalker:
                     ):
                         i.func(current_loc, warch)
                     if walker.disengaged:
+                        walker_trace_graph = JacPIM.gen_walker_trace_graph(
+                            all_nodes, graph, walker
+                        )
+                        plot_and_save(graph, access_pattern, walker_trace_graph)
                         return warch
 
                 # loc ability with walker exit
@@ -514,6 +567,10 @@ class JacWalker:
                     ):
                         i.func(current_loc, warch)
                     if walker.disengaged:
+                        walker_trace_graph = JacPIM.gen_walker_trace_graph(
+                            all_nodes, graph, walker
+                        )
+                        plot_and_save(graph, access_pattern, walker_trace_graph)
                         return warch
 
                 # loc ability with any exit
@@ -521,6 +578,10 @@ class JacWalker:
                     if not i.trigger:
                         i.func(current_loc, warch)
                     if walker.disengaged:
+                        walker_trace_graph = JacPIM.gen_walker_trace_graph(
+                            all_nodes, graph, walker
+                        )
+                        plot_and_save(graph, access_pattern, walker_trace_graph)
                         return warch
 
                 # walker ability with loc exit
@@ -535,6 +596,10 @@ class JacWalker:
                     ):
                         i.func(warch, current_loc)
                     if walker.disengaged:
+                        walker_trace_graph = JacPIM.gen_walker_trace_graph(
+                            all_nodes, graph, walker
+                        )
+                        plot_and_save(graph, access_pattern, walker_trace_graph)
                         return warch
         # walker ability with any exit
         for i in warch._jac_exit_funcs_:
@@ -544,6 +609,14 @@ class JacWalker:
                 return warch
 
         walker.ignores = []
+        walker_trace_graph = JacPIM.gen_walker_trace_graph(all_nodes, graph, walker)
+        random_mapping = random_partition(traversal_path, graph)
+        rounding_mapping = round_robin_partition(traversal_path, graph)
+        trace = [all_nodes.index(node) for node in walker.trace]
+        print_performance_info(graph, random_mapping, walker, walker_code, trace)
+        print_performance_info(graph, rounding_mapping, walker, walker_code, trace)
+
+        # plot_and_save(graph, access_pattern, walker_trace_graph)
         return warch
 
     @staticmethod
@@ -698,6 +771,7 @@ class JacWalker:
             warch, targ = op2, op1
         else:
             raise TypeError("Invalid walker object")
+        # node.spawned_walker_archetypes.append(walker.archetype)
 
         walker: WalkerAnchor = warch.__jac__
         loc: NodeAnchor | EdgeAnchor = assign(walker, targ)
@@ -1557,6 +1631,135 @@ class JacUtils:
         return future.result()
 
 
+class JacPIM:
+    """Jac PIM implementation."""
+
+    @staticmethod
+    def get_walker_code(walker: WalkerAnchor) -> ast.Archetype:
+        """Get the walker type code from walker instance."""
+        for walker_code in JacMachine.program.mod.get_all_sub_nodes(ast.Archetype):
+            if walker_code.get_all_sub_nodes(ast.Name)[0].value == JacPIM._extract_name(
+                walker
+            ):
+                return walker_code
+        raise ValueError(f"Walker code for {walker.archetype} not found in program.")
+
+    @staticmethod
+    def networkx_gen_png(network: nx.DiGraph) -> str:
+        """Generate the networkx png."""
+        import matplotlib.pyplot as plt
+        import os
+
+        # Create a directory for the output if it doesn't exist
+        output_dir = "output"
+        if not os.path.exists(output_dir):
+            os.makedirs(output_dir)
+
+        filename = os.path.join(output_dir, "graph.png")
+
+        # Draw the graph with enhanced annotations
+        plt.figure(figsize=(15, 15))
+        pos = nx.spring_layout(network, k=3, iterations=50)
+
+        nx.draw(
+            network,
+            pos,
+        )
+
+        # Add a legend
+        plt.title("Jac Graph Visualization", fontsize=16, fontweight="bold")
+
+        # Save the figure
+        plt.savefig(filename, dpi=300, bbox_inches="tight")
+        plt.close()
+
+        return filename
+
+    @staticmethod
+    def _get_graph_nodes_and_edges() -> tuple[list[NodeAnchor], list[EdgeAnchor]]:
+        jctx = JacMachine.get_context()
+        all_nodes = [
+            node
+            for node in jctx.mem.__mem__.values()
+            if isinstance(node, NodeAnchor)
+            and JacPIM._extract_name(node.archetype) != "Root"
+        ]
+        all_edges = [
+            edge
+            for edge in jctx.mem.__mem__.values()
+            if isinstance(edge, EdgeAnchor)
+            and JacPIM._extract_name(edge.target.archetype) != "Root"
+            and JacPIM._extract_name(edge.source.archetype) != "Root"
+        ]
+        return all_nodes, all_edges
+
+    @staticmethod
+    def _extract_name(input: Archetype) -> str:
+        return str(input).split("(")[0]
+
+    @staticmethod
+    def get_networkx(
+        all_nodes: list[NodeAnchor], all_edges: list[EdgeAnchor]
+    ) -> nx.DiGraph:
+        """Get the networkx graph for the Jac Input data Graph."""
+        import matplotlib.pyplot as plt
+
+        graph = nx.DiGraph()
+
+        for idx, node_anchor in enumerate(all_nodes):
+            # Add node with detailed annotations
+            graph.add_node(
+                idx,
+                node_type=JacPIM._extract_name(node_anchor.archetype),
+                node_id=getattr(node_anchor.archetype, "id", None),
+                node_size=calculate_size(node_anchor.archetype)
+            )
+
+        # Assign colors by node_type
+        node_types = nx.get_node_attributes(graph, "node_type")
+        unique_types = sorted(set(node_types.values()))
+        cmap = plt.get_cmap("tab10")
+        color_map = {t: cmap(i) for i, t in enumerate(unique_types)}
+
+        # Store color in node attribute
+        for idx, node in enumerate(graph.nodes()):
+            graph.nodes[node]["color"] = color_map[graph.nodes[node]["node_type"]]
+            graph.nodes[node]["is_starting_node"] = (
+                len(all_nodes[idx].spawned_walker_archetypes)
+            ) > 0
+
+        for _idx, edge_anchor in enumerate(all_edges):
+            graph.add_edge(
+                all_nodes.index(edge_anchor.source),
+                all_nodes.index(edge_anchor.target),
+                edge_type=JacPIM._extract_name(edge_anchor.archetype),
+            )
+
+        return graph
+
+    @staticmethod
+    def gen_walker_trace_graph(
+        all_nodes: list[NodeAnchor],
+        original_graph: nx.DiGraph,
+        walker: WalkerAnchor,
+    ) -> nx.DiGraph:
+        """Generate a graph for the walker actual trace."""
+        graph = original_graph.copy()
+        graph.clear_edges()
+        edges = [
+            (all_nodes.index(walker.trace[i]), all_nodes.index(walker.trace[i + 1]))
+            for i in range(len(walker.trace) - 1)
+        ]
+        for idx, (from_node, to_node) in enumerate(edges):
+            attr = graph.get_edge_data(from_node, to_node)
+            if attr is None:
+                attr = {"label": []}
+            label = attr.get("label", [])
+            label.append(idx)
+            graph.add_edge(from_node, to_node, label=label)
+        return graph
+
+
 class JacMachineInterface(
     JacClassReferences,
     JacAccessValidation,
@@ -1567,6 +1770,7 @@ class JacMachineInterface(
     JacCmd,
     JacBasics,
     JacUtils,
+    JacPIM,
 ):
     """Jac Feature."""
 
